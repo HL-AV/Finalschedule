@@ -1,0 +1,295 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>근무 스케줄 조회</title>
+<style>
+  :root { --line:#000; --ink:#1b1d18; --muted:#666b60; --brand:#3d6b12; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; color: var(--ink); background: #f5f6f2;
+    font-family: "Malgun Gothic","맑은 고딕","Apple SD Gothic Neo","Noto Sans KR",-apple-system,sans-serif;
+  }
+  .top { max-width: 1240px; margin: 0 auto; padding: 22px 16px 12px; }
+  h1 { font-size: 20px; margin: 0 0 14px; letter-spacing: -0.3px; }
+  form { display: flex; gap: 8px; flex-wrap: wrap; }
+  input, select, button {
+    font: inherit; font-size: 16px; height: 44px; border-radius: 8px;
+    border: 1px solid #c8ccc1; padding: 0 12px; background: #fff; color: var(--ink);
+  }
+  input { flex: 1 1 200px; min-width: 0; }
+  select { flex: 0 0 auto; }
+  select[hidden] { display: none; }
+  button { background: var(--brand); border-color: var(--brand); color: #fff; font-weight: 700; padding: 0 22px; cursor: pointer; }
+  button:disabled { opacity: .55; cursor: default; }
+  .status { margin-top: 10px; min-height: 20px; font-size: 14px; color: var(--muted); }
+  .status.err { color: #b42318; }
+  .demo { background: #fff6d5; border: 1px solid #e6cf7e; border-radius: 8px; padding: 8px 12px; font-size: 13px; margin-bottom: 12px; }
+  main { max-width: 1240px; margin: 0 auto; padding: 4px 16px 40px; }
+  .wrap { overflow: auto; -webkit-overflow-scrolling: touch; }
+
+  /* 엑셀 표 */
+  table.sch {
+    border-collapse: separate; border-spacing: 0; table-layout: fixed;
+    border-top: 1px solid var(--line); border-left: 1px solid var(--line);
+    font-family: "Malgun Gothic","맑은 고딕","Apple SD Gothic Neo","Noto Sans KR",sans-serif;
+  }
+  table.sch td {
+    border-right: 1px solid var(--line); border-bottom: 1px solid var(--line);
+    height: 25px; padding: 1px 3px; white-space: normal; word-break: keep-all;
+    overflow-wrap: anywhere; overflow: hidden; vertical-align: middle; line-height: 1.15;
+  }
+  table.sch td.sticky { position: sticky; z-index: 1; }
+  table.sch td .ln { display: block; }
+</style>
+</head>
+<body>
+  <div class="top">
+    <h1>근무 스케줄 조회</h1>
+    <div id="demo" class="demo" hidden>
+      미리보기(데모) 모드입니다. <b>김정희</b> 또는 <b>송경아</b>를 입력해 보세요.
+      index.html의 <code>SCRIPT_URL</code>에 Apps Script 주소를 넣으면 실제 시트 데이터가 표시됩니다.
+    </div>
+    <form id="f" autocomplete="off">
+      <input id="name" type="text" placeholder="이름을 입력하세요 (예: 김정희)" aria-label="이름">
+      <select id="month" aria-label="월 선택" hidden></select>
+      <button id="go" type="submit">조회</button>
+    </form>
+    <div id="status" class="status"></div>
+  </div>
+  <main>
+    <div id="out" class="wrap"></div>
+  </main>
+
+<script>
+/* ▼▼▼ Apps Script 웹 앱 배포 후 받은 주소(…/exec)를 따옴표 안에 붙여넣으세요 ▼▼▼ */
+const SCRIPT_URL = 'https://script.google.com/macros/s/AKfycbxx-xDE4xgcipHeh4A430npP4HIDCDH3MFlvhm9UdTny0dcBcNi9XxwR_jGlxZTo6523g/exec';
+/* ▲▲▲ 비워 두면 데모 데이터로 동작합니다 ▲▲▲ */
+
+const STICKY_COLS = 1; // 가로 스크롤 시 고정할 왼쪽 열 수 (매장 열)
+
+const $ = (s) => document.querySelector(s);
+let reqId = 0;
+
+if (!SCRIPT_URL) $('#demo').hidden = false;
+
+$('#f').addEventListener('submit', (e) => { e.preventDefault(); load($('#month').value || ''); });
+$('#month').addEventListener('change', () => { if ($('#name').value.trim()) load($('#month').value); });
+
+async function load(sheet) {
+  const name = $('#name').value.trim();
+  if (!name) { setStatus('이름을 입력해 주세요.', true); $('#name').focus(); return; }
+  const my = ++reqId;
+  setBusy(true);
+  setStatus('불러오는 중…');
+  try {
+    const data = SCRIPT_URL ? await fetchSchedule(name, sheet) : demoData(name);
+    if (my !== reqId) return;
+    fillMonths(data.sheets, data.sheet);
+    if (!data.ok) { $('#out').innerHTML = ''; setStatus(data.error || '조회에 실패했습니다.', true); return; }
+    render(data);
+    setStatus(data.sheet + ' · ' + data.name);
+  } catch (err) {
+    if (my !== reqId) return;
+    $('#out').innerHTML = '';
+    setStatus('서버에 연결하지 못했습니다. 잠시 후 다시 시도해 주세요.', true);
+    console.error(err);
+  } finally {
+    if (my === reqId) setBusy(false);
+  }
+}
+
+async function fetchSchedule(name, sheet) {
+  let url = SCRIPT_URL + '?name=' + encodeURIComponent(name);
+  if (sheet) url += '&sheet=' + encodeURIComponent(sheet);
+  url += '&t=' + Date.now();
+  const res = await fetch(url, { redirect: 'follow' });
+  if (!res.ok) throw new Error('HTTP ' + res.status);
+  return res.json();
+}
+
+function fillMonths(sheets, current) {
+  const sel = $('#month');
+  if (!sheets || !sheets.length) return;
+  const same = sel.options.length === sheets.length &&
+               [...sel.options].every((o, i) => o.value === sheets[i]);
+  if (!same) {
+    sel.innerHTML = '';
+    sheets.forEach((s) => { const o = document.createElement('option'); o.value = s; o.textContent = s; sel.appendChild(o); });
+  }
+  if (current) sel.value = current;
+  sel.hidden = false;
+}
+
+function setStatus(msg, err) { const s = $('#status'); s.textContent = msg; s.classList.toggle('err', !!err); }
+function setBusy(b) { $('#go').disabled = b; $('#month').disabled = b; }
+
+function fontSize(fs) { const n = Number(fs) || 10; return Math.max(6, n) + 'pt'; }
+
+function applyStyle(el, cell) {
+  if (cell.bg) el.style.backgroundColor = cell.bg;
+  if (cell.fc) el.style.color = cell.fc;
+  if (cell.b) el.style.fontWeight = '700';
+  el.style.fontSize = fontSize(cell.fs);
+  let al = cell.al;
+  if (!al) al = /^-?[\d.,]+$/.test(String(cell.v).trim()) ? 'right' : 'left';
+  el.style.textAlign = al;
+}
+
+const FONT_FAMILY = '"Malgun Gothic","맑은 고딕","Apple SD Gothic Neo","Noto Sans KR",sans-serif';
+const measureCtx = document.createElement('canvas').getContext('2d');
+function fitWidth(cells) {
+  let max = 0;
+  cells.forEach((cell) => {
+    if (!cell || !String(cell.v).trim()) return;
+    measureCtx.font = (cell.b ? '700 ' : '400 ') + fontSize(cell.fs) + ' ' + FONT_FAMILY;
+    max = Math.max(max, measureCtx.measureText(String(cell.v)).width);
+  });
+  return Math.ceil(max) + 14; // 좌우 여백 + 테두리
+}
+
+function render(d) {
+  const W = d.width;
+  const covered = new Set();
+  const mAt = new Map();
+  (d.merges || []).forEach((m) => {
+    mAt.set(m.r + ',' + m.c, m);
+    for (let i = 0; i < m.rs; i++) for (let j = 0; j < m.cs; j++) if (i || j) covered.add((m.r + i) + ',' + (m.c + j));
+  });
+
+  const widths = [];
+  for (let c = 0; c < W; c++) {
+    let w = Number((d.colWidths || [])[c]) || 60;
+    if (c === 1) w -= 30;      // 2번째 열: 30 줄임 (20 + 10)
+    else if (c >= 2) w -= 60;  // 3번째 ~ 마지막 열: 60 줄임 (40 + 20)
+    widths.push(Math.max(18, w));
+  }
+  // 1번째 열: 글자가 줄바꿈 없이 한 줄로 보이도록 가장 긴 글자에 맞춤
+  widths[0] = fitWidth(d.rows.map((row, r) => {
+    const m = mAt.get(r + ',0');
+    return (m && m.cs > 1) || covered.has(r + ',0') ? null : row[0];
+  }));
+  const left = []; let acc = 0;
+  widths.forEach((w, c) => { left[c] = acc; acc += w; });
+
+  const table = document.createElement('table');
+  table.className = 'sch';
+  table.style.width = acc + 'px';
+  const cg = document.createElement('colgroup');
+  widths.forEach((w) => { const col = document.createElement('col'); col.style.width = w + 'px'; cg.appendChild(col); });
+  table.appendChild(cg);
+
+  const tb = document.createElement('tbody');
+  d.rows.forEach((row, r) => {
+    const tr = document.createElement('tr');
+    for (let c = 0; c < W; c++) {
+      const key = r + ',' + c;
+      if (covered.has(key)) continue;
+      const cell = row[c] || { v: '' };
+      const m = mAt.get(key);
+      const td = document.createElement('td');
+      if (m) { if (m.rs > 1) td.rowSpan = m.rs; if (m.cs > 1) td.colSpan = m.cs; }
+      applyStyle(td, cell);
+      if (m && m.lines) {
+        td.style.textAlign = cell.al || 'center';
+        td.style.verticalAlign = 'top';
+        td.style.whiteSpace = 'normal';
+        m.lines.forEach((l) => {
+          const s = document.createElement('span');
+          s.className = 'ln';
+          s.textContent = l.v;
+          s.style.fontSize = fontSize(l.fs);
+          if (l.b) s.style.fontWeight = '700';
+          if (l.fc) s.style.color = l.fc;
+          td.appendChild(s);
+        });
+      } else {
+        td.textContent = cell.v;
+      }
+      const span = m ? m.cs : 1;
+      if (c === 0 && span === 1) td.style.whiteSpace = 'nowrap';
+      if (c < STICKY_COLS && c + span <= STICKY_COLS) {
+        td.classList.add('sticky');
+        td.style.left = left[c] + 'px';
+        if (!cell.bg) td.style.backgroundColor = '#fff';
+      }
+      tr.appendChild(td);
+    }
+    tb.appendChild(tr);
+  });
+  table.appendChild(tb);
+
+  const out = $('#out');
+  out.innerHTML = '';
+  out.appendChild(table);
+}
+
+/* ── 데모 데이터 (SCRIPT_URL이 비어 있을 때만 사용) ───────────── */
+function demoData(name) {
+  const n = name.replace(/\s+/g, '').replace(/^AR(?=.)/i, '');
+  const sheets = ['26.11'];
+  const G = '#92d050', GR = '#d9d9d9', Y = '#ffffcc', LG = '#c6efce', WH = '#ffffff';
+  const C = (v, o) => Object.assign({ v: String(v), bg: WH, fc: '#000000', b: 0, fs: 10, al: 'center' }, o || {});
+  const wd = ['일', '월', '화', '수', '목', '금', '토'];
+
+  const h1 = [C('26.11', { fs: 16, b: 1, al: 'right' }), C('', { bg: G }), C('20', { bg: G, b: 1, fs: 11 }), C('11월', { bg: G, b: 1, fs: 11 })];
+  const h2 = [C('매장', { bg: G, b: 1 }), C('BA', { bg: G, b: 1 }), C('근무일수/week', { bg: G, b: 1 }), C('', { bg: G })];
+  for (let d = 1; d <= 30; d++) { h1.push(C(d, { bg: G, b: 1, fs: 11 })); h2.push(C(wd[(d - 1) % 7], { bg: G, b: 1 })); }
+
+  const P = {
+    '김정희': [
+      ['현대프리미엄아울렛김포점', '김정희', C('20', { fs: 11 }), [1, 6, 8, 13, 15, 20, 22, 27, 29]],
+      ['롯데몰김포공항점', '김정희', C(''), [5, 12, 19, 26]],
+      ['인천공항제1여객터미널점', '김정희', C(''), [7, 14, 21, 28]],
+      ['왕십리역사점', '김정희', C(''), [2, 9, 30]],
+      ['왕십리역사점', 'AR김정희', C('2', { fs: 11 }), [16, 23], { yellow: 1 }]
+    ],
+    '송경아': [
+      ['수원AK타운중앙점', '송경아', C('21', { fs: 11 }), [1, 2, 8, 9, 15, 16, 22, 23, 29, 30], { nameBg: LG }],
+      ['올리브영 범계 타운', '송경아', C('연차적용x', { fs: 6 }), [6, 7, 14, 20, 21, 27, 28], { nameBg: LG, gray: [13] }],
+      ['타임빌라스수원점', '송경아', C(''), [5, 12, 19, 26], { nameBg: LG }]
+    ]
+  };
+  if (!P[n]) {
+    return { ok: false, notFound: true, sheets, sheet: '26.11',
+      error: "[26.11] 시트에 '" + name + "' 이름의 스케줄이 없습니다. (데모에서는 김정희, 송경아만 조회됩니다)" };
+  }
+
+  const rows = [h1, h2];
+  P[n].forEach(([store, ba, cCell, days, opt]) => {
+    opt = opt || {};
+    const r = [C(store, { fs: 10 }), C(ba, { bg: opt.nameBg || WH }), cCell, C(days.length, { fs: 11 })];
+    for (let d = 1; d <= 30; d++) {
+      const on = days.indexOf(d) >= 0;
+      let bg = WH;
+      if ((opt.gray || []).indexOf(d) >= 0) bg = GR;
+      if (on && opt.yellow) bg = Y;
+      r.push(C(on ? '1' : '', { bg }));
+    }
+    rows.push(r);
+  });
+
+  // 머리글 병합 + 근무일수 열 묶기
+  const merges = [{ r: 1, c: 2, rs: 1, cs: 2 }];
+  let i = 2;
+  while (i < rows.length) {
+    let j = i;
+    while (j + 1 < rows.length && rows[j + 1][1].v === rows[i][1].v) j++;
+    if (j > i) {
+      const lines = [];
+      for (let k = i; k <= j; k++) if (rows[k][2].v) lines.push({ v: rows[k][2].v, fs: rows[k][2].fs, b: 0, fc: '#000000' });
+      merges.push({ r: i, c: 2, rs: j - i + 1, cs: 1, lines });
+    }
+    i = j + 1;
+  }
+
+  const colWidths = [190, 82, 46, 40];
+  for (let d = 1; d <= 30; d++) colWidths.push(28);
+
+  return { ok: true, name, sheets, sheet: '26.11', width: 34, headerRows: 2,
+           colWidths, rows, merges, count: rows.length - 2 };
+}
+</script>
+</body>
+</html>
